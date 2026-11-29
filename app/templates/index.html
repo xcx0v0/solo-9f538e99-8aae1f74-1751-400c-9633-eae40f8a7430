@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>冷卷 Merkle 恢复台</title>
+<style>
+  :root {
+    --bg:#0f1420; --panel:#171e2e; --line:#28314a; --fg:#dce4f5;
+    --muted:#8794b2; --ok:#2ecc71; --warn:#f39c12; --bad:#e74c3c;
+    --info:#4aa3ff; --stored:#7f8c8d;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC",sans-serif; }
+  main { max-width:1080px; margin:0 auto; padding:24px 18px 60px; }
+  h1 { font-size:20px; margin:0 0 16px; }
+  h2 { font-size:15px; margin:26px 0 10px; color:var(--muted);
+       text-transform:uppercase; letter-spacing:.08em; }
+  .panel { background:var(--panel); border:1px solid var(--line);
+           border-radius:10px; padding:16px; margin-bottom:14px; }
+  label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
+  input[type=text],input[type=number],textarea {
+    width:100%; background:#0c1220; color:var(--fg);
+    border:1px solid var(--line); border-radius:6px; padding:8px 10px;
+    font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; }
+  textarea { min-height:70px; resize:vertical; word-break:break-all; }
+  button { background:var(--info); color:#06121f; border:0; border-radius:6px;
+           padding:8px 16px; font-weight:600; cursor:pointer; margin-top:12px; }
+  button.danger { background:var(--bad); color:#fff; }
+  button:disabled { opacity:.4; cursor:not-allowed; }
+  .row { display:flex; gap:14px; flex-wrap:wrap; }
+  .row > div { flex:1; min-width:220px; }
+  .flash { border-radius:6px; padding:10px 12px; margin-bottom:10px;
+           border:1px solid var(--line); }
+  .flash.ok { border-color:var(--ok); } .flash.error { border-color:var(--bad); }
+  .flash.info { border-color:var(--info); }
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+           gap:10px; }
+  .stat { background:#0c1220; border:1px solid var(--line); border-radius:8px;
+          padding:10px 12px; }
+  .stat .k { font-size:11px; color:var(--muted); }
+  .stat .v { font-size:18px; font-weight:700; font-family:ui-monospace,monospace; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(64px,1fr));
+          gap:6px; }
+  .cell { border-radius:6px; padding:6px 4px; text-align:center;
+          font-size:11px; font-family:ui-monospace,monospace;
+          border:1px solid var(--line); text-decoration:none; color:inherit;
+          display:block; }
+  .cell.verified { background:rgba(46,204,113,.22); border-color:var(--ok); }
+  .cell.stored   { background:rgba(127,140,141,.22); }
+  .cell.mismatch { background:rgba(231,76,60,.25); border-color:var(--bad); }
+  .cell.missing  { background:#0c1220; color:var(--muted); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line);
+          font-family:ui-monospace,monospace; }
+  th { color:var(--muted); font-weight:500; }
+  .pill { padding:2px 8px; border-radius:99px; font-size:11px; }
+  .pill.verified { background:rgba(46,204,113,.2); color:var(--ok); }
+  .pill.pending  { background:rgba(243,156,18,.2); color:var(--warn); }
+  .pill.body_mismatch,.pill.proof_invalid
+    { background:rgba(231,76,60,.2); color:var(--bad); }
+  tr.bad td { background:rgba(231,76,60,.08); }
+  .legend span { margin-right:14px; font-size:12px; color:var(--muted); }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:2px;
+         margin-right:5px; vertical-align:middle; }
+  code { color:var(--info); }
+  .mono { font-family:ui-monospace,monospace; word-break:break-all; }
+</style>
+</head>
+<body>
+<main>
+<h1>冷卷 Merkle 恢复台</h1>
+
+{% with msgs = get_flashed_messages(with_categories=true) %}
+  {% for cat, m in msgs %}<div class="flash {{ cat }}">{{ m }}</div>{% endfor %}
+{% endwith %}
+
+{% if not s.initialized %}
+<div class="panel">
+  <h2 style="margin-top:0">封存参数</h2>
+  <form method="post" action="{{ url_for('init_job') }}">
+    <label>原 Merkle 根（64 位十六进制，可选 0x 前缀）</label>
+    <input type="text" name="root" required placeholder="sha256 hex root">
+    <label>日志片数（{{ min_leaves }}～{{ max_leaves }}，必须是 2 的幂）</label>
+    <input type="number" name="leaf_count" required min="{{ min_leaves }}"
+           max="{{ max_leaves }}" step="1">
+    <button type="submit">封存恢复任务</button>
+  </form>
+</div>
+{% else %}
+<div class="panel">
+  <div class="row">
+    <div>
+      <div class="k" style="font-size:11px;color:var(--muted)">原 Merkle 根</div>
+      <div class="mono">{{ s.root }}</div>
+    </div>
+    <div style="max-width:260px">
+      <div class="k" style="font-size:11px;color:var(--muted)">片数 / 树高 h</div>
+      <div class="mono">{{ s.leaf_count }} / {{ s.height }}</div>
+      <div class="k" style="font-size:11px;color:var(--muted);margin-top:6px">
+        每片摘要读取预算（4h）</div>
+      <div class="mono">{{ s.read_budget_per_chunk }} 条</div>
+    </div>
+  </div>
+</div>
+
+<div class="panel">
+  <h2 style="margin-top:0">实读计数</h2>
+  <div class="stats">
+    <div class="stat"><div class="k">累计摘要实读</div>
+      <div class="v">{{ s.counters.digest_reads_total }}</div></div>
+    <div class="stat"><div class="k">最近一片实读 / 预算</div>
+      <div class="v">{{ s.counters.last_chunk_digest_reads }}
+        / {{ s.read_budget_per_chunk }}</div></div>
+    <div class="stat"><div class="k">已存正文回读</div>
+      <div class="v">{{ s.counters.body_rereads_total }}</div></div>
+    <div class="stat"><div class="k">补传次数（含覆盖重传）</div>
+      <div class="v">{{ s.counters.chunk_uploads }}</div></div>
+    <div class="stat"><div class="k">未验证片覆盖次数</div>
+      <div class="v">{{ s.counters.chunk_overwrites }}</div></div>
+    <div class="stat"><div class="k">证明数 / 路径节点数</div>
+      <div class="v">{{ s.counters.proof_uploads }}
+        / {{ s.counters.proof_path_elements_total }}</div></div>
+  </div>
+</div>
+
+<div class="panel">
+  <h2 style="margin-top:0">进度</h2>
+  <div class="legend">
+    <span><i class="dot" style="background:var(--ok)"></i>已验证可下载
+      {{ s.counts.verified }}</span>
+    <span><i class="dot" style="background:var(--stored)"></i>已收待验证
+      {{ s.counts.stored }}</span>
+    <span><i class="dot" style="background:var(--bad)"></i>校验不符
+      {{ s.counts.mismatch }}</span>
+    <span><i class="dot" style="background:#28314a"></i>缺失
+      {{ s.counts.missing }}</span>
+  </div>
+  <div class="grid" style="margin-top:12px">
+    {% for leaf in s.leaves %}
+      {% if leaf.status == 'verified' %}
+        <a class="cell verified" title="片 {{ leaf.index }} 已验证，点击下载"
+           href="{{ url_for('download', leaf_idx=leaf.index) }}">
+          #{{ leaf.index }} ✓</a>
+      {% else %}
+        <div class="cell {{ leaf.status }}"
+             title="片 {{ leaf.index }} {{ leaf.status }} {{ leaf.flags|join(' ') }}">
+          #{{ leaf.index }}</div>
+      {% endif %}
+    {% endfor %}
+  </div>
+</div>
+
+<div class="panel">
+  <h2 style="margin-top:0">子树证明与范围状态</h2>
+  {% if s.subtrees %}
+  <table>
+    <tr><th>层级</th><th>节点</th><th>叶子范围</th><th>摘要</th>
+        <th>路径长</th><th>状态</th></tr>
+    {% for t in s.subtrees %}
+    <tr class="{{ 'bad' if t.status in bad_statuses else '' }}">
+      <td>L{{ t.level }}</td><td>#{{ t.index }}</td>
+      <td>[{{ t.span[0] }}, {{ t.span[1] }})</td>
+      <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis">
+        {{ t.digest[:16] }}…</td>
+      <td>{{ t.path_len }}</td>
+      <td><span class="pill {{ t.status }}">{{ t.status }}</span></td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p style="color:var(--muted)">尚无子树证明。</p>
+  {% endif %}
+</div>
+
+<div class="panel">
+  <h2 style="margin-top:0">补传日志片（multipart）</h2>
+  <form method="post" action="{{ url_for('upload_chunk') }}"
+        enctype="multipart/form-data">
+    <label>原编号（0 ～ {{ s.leaf_count - 1 }}）</label>
+    <input type="number" name="index" required min="0"
+           max="{{ s.leaf_count - 1 }}">
+    <label>正文文件</label>
+    <input type="file" name="body" required>
+    <button type="submit">补传该片</button>
+  </form>
+</div>
+
+<div class="panel">
+  <h2 style="margin-top:0">另传子树 SHA-256 摘要与路径证明</h2>
+  <form method="post" action="{{ url_for('upload_proof') }}">
+    <div class="row">
+      <div><label>子树层级（0=单片，{{ s.height }}=整卷）</label>
+        <input type="number" name="level" required min="0"
+               max="{{ s.height }}"></div>
+      <div><label>该层节点编号</label>
+        <input type="number" name="index" required min="0"></div>
+    </div>
+    <label>子树摘要（64 位 hex）</label>
+    <input type="text" name="digest" required>
+    <label>路径兄弟摘要（JSON 数组，或逗号/空格分隔；自底向上）</label>
+    <textarea name="path" placeholder='["abcd…", "ef01…"]'></textarea>
+    <button type="submit">提交证明</button>
+  </form>
+</div>
+
+<div class="panel">
+  <h2 style="margin-top:0">运维</h2>
+  <form method="post" action="{{ url_for('reset') }}"
+        onsubmit="return confirm('确定清空全部状态？')">
+    <button class="danger" type="submit">清空并重新封存</button>
+  </form>
+</div>
+{% endif %}
+</main>
+</body>
+</html>

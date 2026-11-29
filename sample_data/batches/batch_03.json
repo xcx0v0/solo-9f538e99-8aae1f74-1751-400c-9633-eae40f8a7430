@@ -1,0 +1,24 @@
+{
+  "batch": 3,
+  "chunks": [
+    {
+      "index": 3,
+      "file": "chunks/chunk_00000003.bin"
+    },
+    {
+      "index": 7,
+      "file": "chunks/chunk_00000007.bin"
+    },
+    {
+      "index": 11,
+      "file": "chunks/chunk_00000011.bin"
+    },
+    {
+      "index": 15,
+      "file": "chunks/chunk_00000015.bin"
+    }
+  ],
+  "proofs": [
+    "proofs/proof_L2_0003.json"
+  ]
+}
