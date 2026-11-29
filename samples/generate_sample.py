@@ -42,6 +42,100 @@ def deterministic_chunk(index: int, size: int) -> bytes:
     return bytes(out[:size])
 
 
+def corrected_chunk(index: int, size: int) -> bytes:
+    """Deterministic *correction* volume: same chunk count, different bytes.
+
+    Chunks in the first half stay byte-identical to the original volume so a
+    realistic demo can show shared, already-supplyable bodies; every chunk in
+    the second half is rewritten, yielding a different sealed root.
+    """
+    original = deterministic_chunk(index, size)
+    if index % 2 == 0:
+        return original
+    header = f"corrected-chunk {index:08d}\n".encode()
+    block = merkle.leaf_digest(
+        index.to_bytes(8, "little") + b"correction-seed-v2")
+    out = bytearray(header)
+    while len(out) < size:
+        out += block
+        block = merkle.node_digest(block, block)[:32]
+    return bytes(out[:size])
+
+
+def write_volume(out: Path, leaves_count: int, chunk_size: int,
+                 subtree_level: int, batches: int,
+                 chunk_fn) -> dict:
+    """Build a complete sealed-volume sample under ``out`` (recreated)."""
+    h = merkle.tree_height(leaves_count)
+    if out.exists():
+        shutil.rmtree(out)
+    (out / "chunks").mkdir(parents=True)
+    (out / "proofs").mkdir()
+    (out / "batches").mkdir()
+
+    # 1) chunks and leaf hashes
+    leaves: list[bytes] = []
+    for i in range(leaves_count):
+        body = chunk_fn(i, chunk_size)
+        (out / "chunks" / f"chunk_{i:08d}.bin").write_bytes(body)
+        leaves.append(merkle.leaf_digest(body))
+
+    # 2) full tree and root
+    levels = merkle.build_levels(leaves)
+    root = levels[-1][0]
+    (out / "root.txt").write_text(root.hex() + "\n")
+    (out / "tree.json").write_text(json.dumps(
+        [[d.hex() for d in lev] for lev in levels], indent=2))
+
+    # 3) one proof per subtree at the requested level
+    proof_files: list[str] = []
+    n_sub = 1 << (h - subtree_level)
+    width = 1 << subtree_level
+    for j in range(n_sub):
+        lo = j * width
+        payload = {
+            "level": subtree_level,
+            "index": j,
+            "span": [lo, lo + width],
+            "digest": levels[subtree_level][j].hex(),
+            "path": build_proof(levels, subtree_level, j),
+        }
+        name = f"proof_L{subtree_level}_{j:04d}.json"
+        (out / "proofs" / name).write_text(json.dumps(payload, indent=2))
+        proof_files.append(name)
+
+    # 4) batches: round-robin chunks and proofs so every batch is shippable on
+    #    its own and any arrival order works.
+    chunk_files = [f"chunks/chunk_{i:08d}.bin" for i in range(leaves_count)]
+    batch_rows: list[dict] = [
+        {"batch": b, "chunks": [], "proofs": []} for b in range(batches)
+    ]
+    for k, name in enumerate(chunk_files):
+        idx = int(name.split("_")[-1].split(".")[0])
+        batch_rows[k % batches]["chunks"].append({"index": idx, "file": name})
+    for k, name in enumerate(proof_files):
+        batch_rows[k % batches]["proofs"].append(f"proofs/{name}")
+    for b in batch_rows:
+        (out / "batches" / f"batch_{b['batch']:02d}.json").write_text(
+            json.dumps(b, indent=2))
+
+    manifest = {
+        "leaf_count": leaves_count,
+        "height": h,
+        "chunk_size": chunk_size,
+        "root": root.hex(),
+        "subtree_level": subtree_level,
+        "subtree_count": n_sub,
+        "subtree_span": width,
+        "batches": batches,
+        "batch_files": [f"batches/batch_{b:02d}.json"
+                        for b in range(batches)],
+        "proof_files": [f"proofs/{n_}" for n_ in proof_files],
+    }
+    (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    return manifest
+
+
 def build_proof(levels: list[list[bytes]], level: int, index: int) -> list[str]:
     """Sibling path from (level, index) up to the root, bottom-up."""
     path: list[str] = []
@@ -64,6 +158,9 @@ def main() -> None:
                     help="number of batches to split the shipment into")
     ap.add_argument("--out", default="sample_data",
                     help="output directory (recreated from scratch)")
+    ap.add_argument("--correction-out",
+                    help="also write a correction volume (same chunk count, "
+                         "different root) to this directory")
     args = ap.parse_args()
 
     if not merkle.is_power_of_two(args.leaves) or not (
@@ -77,74 +174,23 @@ def main() -> None:
         raise SystemExit("batches must be in [1, leaves]")
 
     out = Path(args.out)
-    if out.exists():
-        shutil.rmtree(out)
-    (out / "chunks").mkdir(parents=True)
-    (out / "proofs").mkdir()
-    (out / "batches").mkdir()
-
-    # 1) chunks and leaf hashes
-    leaves: list[bytes] = []
-    for i in range(args.leaves):
-        body = deterministic_chunk(i, args.chunk_size)
-        (out / "chunks" / f"chunk_{i:08d}.bin").write_bytes(body)
-        leaves.append(merkle.leaf_digest(body))
-
-    # 2) full tree and root
-    levels = merkle.build_levels(leaves)
-    root = levels[-1][0]
-    (out / "root.txt").write_text(root.hex() + "\n")
-    (out / "tree.json").write_text(json.dumps(
-        [[d.hex() for d in lev] for lev in levels], indent=2))
-
-    # 3) one proof per subtree at the requested level
-    proof_files: list[str] = []
-    n_sub = 1 << (h - args.subtree_level)
-    width = 1 << args.subtree_level
-    for j in range(n_sub):
-        lo = j * width
-        payload = {
-            "level": args.subtree_level,
-            "index": j,
-            "span": [lo, lo + width],
-            "digest": levels[args.subtree_level][j].hex(),
-            "path": build_proof(levels, args.subtree_level, j),
-        }
-        name = f"proof_L{args.subtree_level}_{j:04d}.json"
-        (out / "proofs" / name).write_text(json.dumps(payload, indent=2))
-        proof_files.append(name)
-
-    # 4) batches: round-robin chunks and proofs so every batch is shippable on
-    #    its own and any arrival order works.
-    chunk_files = [f"chunks/chunk_{i:08d}.bin" for i in range(args.leaves)]
-    batches: list[dict] = [
-        {"batch": b, "chunks": [], "proofs": []} for b in range(args.batches)
-    ]
-    for k, name in enumerate(chunk_files):
-        idx = int(name.split("_")[-1].split(".")[0])
-        batches[k % args.batches]["chunks"].append({"index": idx, "file": name})
-    for k, name in enumerate(proof_files):
-        batches[k % args.batches]["proofs"].append(f"proofs/{name}")
-    for b in batches:
-        (out / "batches" / f"batch_{b['batch']:02d}.json").write_text(
-            json.dumps(b, indent=2))
-
-    manifest = {
-        "leaf_count": args.leaves,
-        "height": h,
-        "chunk_size": args.chunk_size,
-        "root": root.hex(),
-        "subtree_level": args.subtree_level,
-        "subtree_count": n_sub,
-        "subtree_span": width,
-        "batches": args.batches,
-        "batch_files": [f"batches/batch_{b:02d}.json"
-                        for b in range(args.batches)],
-        "proof_files": [f"proofs/{n}" for n in proof_files],
-    }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2))
+    manifest = write_volume(
+        out, args.leaves, args.chunk_size, args.subtree_level,
+        args.batches, deterministic_chunk)
     print(json.dumps(manifest, indent=2))
     print(f"\nsample volume written to {out}/")
+
+    if args.correction_out:
+        corr = Path(args.correction_out)
+        manifest2 = write_volume(
+            corr, args.leaves, args.chunk_size, args.subtree_level,
+            args.batches, corrected_chunk)
+        assert manifest2["leaf_count"] == manifest["leaf_count"]
+        assert manifest2["root"] != manifest["root"], \
+            "correction root must differ from the original root"
+        print(json.dumps(manifest2, indent=2))
+        print(f"\ncorrection volume written to {corr}/ "
+              f"(same {manifest2['leaf_count']} chunks, new root)")
 
 
 if __name__ == "__main__":

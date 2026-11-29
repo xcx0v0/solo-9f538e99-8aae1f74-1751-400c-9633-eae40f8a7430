@@ -8,7 +8,7 @@
   :root {
     --bg:#0f1420; --panel:#171e2e; --line:#28314a; --fg:#dce4f5;
     --muted:#8794b2; --ok:#2ecc71; --warn:#f39c12; --bad:#e74c3c;
-    --info:#4aa3ff; --stored:#7f8c8d;
+    --info:#4aa3ff; --stored:#7f8c8d; --cand:#a974ff;
   }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--fg);
@@ -20,7 +20,7 @@
   .panel { background:var(--panel); border:1px solid var(--line);
            border-radius:10px; padding:16px; margin-bottom:14px; }
   label { display:block; font-size:12px; color:var(--muted); margin:8px 0 4px; }
-  input[type=text],input[type=number],textarea {
+  input[type=text],input[type=number],textarea,select {
     width:100%; background:#0c1220; color:var(--fg);
     border:1px solid var(--line); border-radius:6px; padding:8px 10px;
     font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px; }
@@ -28,6 +28,7 @@
   button { background:var(--info); color:#06121f; border:0; border-radius:6px;
            padding:8px 16px; font-weight:600; cursor:pointer; margin-top:12px; }
   button.danger { background:var(--bad); color:#fff; }
+  button.warn { background:var(--warn); color:#1a1206; }
   button:disabled { opacity:.4; cursor:not-allowed; }
   .row { display:flex; gap:14px; flex-wrap:wrap; }
   .row > div { flex:1; min-width:220px; }
@@ -46,11 +47,13 @@
   .cell { border-radius:6px; padding:6px 4px; text-align:center;
           font-size:11px; font-family:ui-monospace,monospace;
           border:1px solid var(--line); text-decoration:none; color:inherit;
-          display:block; }
+          display:block; position:relative; }
   .cell.verified { background:rgba(46,204,113,.22); border-color:var(--ok); }
   .cell.stored   { background:rgba(127,140,141,.22); }
   .cell.mismatch { background:rgba(231,76,60,.25); border-color:var(--bad); }
   .cell.missing  { background:#0c1220; color:var(--muted); }
+  .cell .cmark { position:absolute; top:2px; right:4px; color:var(--cand);
+                 font-size:10px; font-weight:700; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
   th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line);
           font-family:ui-monospace,monospace; }
@@ -60,12 +63,22 @@
   .pill.pending  { background:rgba(243,156,18,.2); color:var(--warn); }
   .pill.body_mismatch,.pill.proof_invalid
     { background:rgba(231,76,60,.2); color:var(--bad); }
+  .pill.active   { background:rgba(74,163,255,.2); color:var(--info); }
+  .pill.candidate{ background:rgba(169,116,255,.22); color:var(--cand); }
+  .pill.retired  { background:rgba(127,140,141,.2); color:var(--stored); }
   tr.bad td { background:rgba(231,76,60,.08); }
   .legend span { margin-right:14px; font-size:12px; color:var(--muted); }
   .dot { display:inline-block; width:9px; height:9px; border-radius:2px;
          margin-right:5px; vertical-align:middle; }
   code { color:var(--info); }
   .mono { font-family:ui-monospace,monospace; word-break:break-all; }
+  .mcard { border:1px solid var(--line); border-radius:8px; padding:12px;
+           background:#0c1220; margin-bottom:10px; }
+  .mcard.active { border-color:var(--info); }
+  .mcard.candidate { border-color:var(--cand); }
+  .mcard.retired { opacity:.75; }
+  .inline { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .inline input { max-width:110px; }
 </style>
 </head>
 <body>
@@ -90,17 +103,76 @@
 </div>
 {% else %}
 <div class="panel">
+  <h2 style="margin-top:0">封存单（manifest）</h2>
+  {% for m in s.manifests %}
+  <div class="mcard {{ m.role }}">
+    <div class="inline" style="justify-content:space-between">
+      <div>
+        <span class="pill {{ m.role }}">#{{ m.id }} {{ m.role }}</span>
+        {% if m.id == s.active_manifest_id %}
+          <span style="color:var(--muted);font-size:12px">现行单：补片与下载按此单放行</span>
+        {% elif m.id == s.candidate_manifest_id %}
+          <span style="color:var(--muted);font-size:12px">更正单：准备中，可另补路径证明</span>
+        {% else %}
+          <span style="color:var(--muted);font-size:12px">已停用旧单：迟到证明不再接受</span>
+        {% endif %}
+      </div>
+      <div style="font-size:12px;color:var(--muted)">
+        已核验片 {{ m.verified_leaves }}/{{ s.leaf_count }}
+      </div>
+    </div>
+    <div class="mono" style="margin-top:8px;font-size:12px">{{ m.root }}</div>
+  </div>
+  {% endfor %}
+
+  {% if s.candidate_manifest_id is none %}
+  <form method="post" action="{{ url_for('register_candidate') }}">
+    <label>更正封存单的新 Merkle 根（片数与现行单相同，根必须不同）</label>
+    <input type="text" name="root" required placeholder="new sha256 hex root">
+    <button type="submit">登记更正单（恢复页继续按现行单供数）</button>
+  </form>
+  {% else %}
+  <div class="row">
+    <form method="post" action="{{ url_for('switch_manifest') }}" style="flex:2">
+      <label>申请切换：必须持续供数的连续片号区间（半开区间 [lo, hi)）</label>
+      <div class="inline">
+        <input type="number" name="lo" required min="0"
+               max="{{ s.leaf_count - 1 }}" placeholder="lo">
+        <input type="number" name="hi" required min="1"
+               max="{{ s.leaf_count }}" placeholder="hi">
+        <button type="submit">整段通过更正单核验才切换</button>
+      </div>
+      <div style="font-size:12px;color:var(--muted);margin-top:6px">
+        判定最多查 {{ s.switch_budget }} 条（4h）锚点核验记录，不足时读 1 条覆盖汇总；
+        切换不读正文、不逐片扫描、不改写任何状态。
+      </div>
+    </form>
+    <form method="post" action="{{ url_for('cancel_candidate') }}"
+          onsubmit="return confirm('确定撤回更正单及其全部证明？')" style="flex:1">
+      <button class="warn" type="submit">撤回更正单</button>
+    </form>
+  </div>
+  {% endif %}
+
+  {% if s.last_switch %}
+  <div style="margin-top:10px;font-size:12px" class="mono">
+    最近一次切换判定：{{ s.last_switch }}
+  </div>
+  {% endif %}
+</div>
+
+<div class="panel">
   <div class="row">
     <div>
-      <div class="k" style="font-size:11px;color:var(--muted)">原 Merkle 根</div>
+      <div class="k" style="font-size:11px;color:var(--muted)">现行单 Merkle 根</div>
       <div class="mono">{{ s.root }}</div>
     </div>
     <div style="max-width:260px">
       <div class="k" style="font-size:11px;color:var(--muted)">片数 / 树高 h</div>
       <div class="mono">{{ s.leaf_count }} / {{ s.height }}</div>
       <div class="k" style="font-size:11px;color:var(--muted);margin-top:6px">
-        每片摘要读取预算（4h）</div>
-      <div class="mono">{{ s.read_budget_per_chunk }} 条</div>
+        每片摘要读取预算（4h）/ 切换判定预算（4h）</div>
+      <div class="mono">{{ s.read_budget_per_chunk }} / {{ s.switch_budget }} 条</div>
     </div>
   </div>
 </div>
@@ -122,13 +194,21 @@
     <div class="stat"><div class="k">证明数 / 路径节点数</div>
       <div class="v">{{ s.counters.proof_uploads }}
         / {{ s.counters.proof_path_elements_total }}</div></div>
+    <div class="stat"><div class="k">更正单证明数</div>
+      <div class="v">{{ s.counters.candidate_proof_uploads }}</div></div>
+    <div class="stat"><div class="k">切换实读（锚点/汇总）</div>
+      <div class="v">{{ s.counters.last_switch_anchor_reads }}
+        / {{ s.counters.last_switch_summary_reads }}</div></div>
+    <div class="stat"><div class="k">切换尝试 / 成功切换</div>
+      <div class="v">{{ s.counters.switch_attempts }}
+        / {{ s.manifests | selectattr('role','equalto','retired') | list | length }}</div></div>
   </div>
 </div>
 
 <div class="panel">
-  <h2 style="margin-top:0">进度</h2>
+  <h2 style="margin-top:0">进度（按现行单着色；紫色 ◆ 表示更正单也已核验）</h2>
   <div class="legend">
-    <span><i class="dot" style="background:var(--ok)"></i>已验证可下载
+    <span><i class="dot" style="background:var(--ok)"></i>现行单已验证可下载
       {{ s.counts.verified }}</span>
     <span><i class="dot" style="background:var(--stored)"></i>已收待验证
       {{ s.counts.stored }}</span>
@@ -136,16 +216,22 @@
       {{ s.counts.mismatch }}</span>
     <span><i class="dot" style="background:#28314a"></i>缺失
       {{ s.counts.missing }}</span>
+    {% if s.candidate_manifest_id %}
+    <span><i class="dot" style="background:var(--cand)"></i>更正单已核验
+      {{ s.candidate_verified_count }}</span>
+    {% endif %}
   </div>
   <div class="grid" style="margin-top:12px">
     {% for leaf in s.leaves %}
       {% if leaf.status == 'verified' %}
-        <a class="cell verified" title="片 {{ leaf.index }} 已验证，点击下载"
+        <a class="cell verified" title="片 {{ leaf.index }} 现行单已验证，点击下载{% if leaf.candidate_verified %}；更正单也已核验{% endif %}"
            href="{{ url_for('download', leaf_idx=leaf.index) }}">
+          {% if leaf.candidate_verified %}<span class="cmark">◆</span>{% endif %}
           #{{ leaf.index }} ✓</a>
       {% else %}
         <div class="cell {{ leaf.status }}"
-             title="片 {{ leaf.index }} {{ leaf.status }} {{ leaf.flags|join(' ') }}">
+             title="片 {{ leaf.index }} {{ leaf.status }} {{ leaf.flags|join(' ') }}{% if leaf.candidate_verified %}；更正单已核验{% endif %}">
+          {% if leaf.candidate_verified %}<span class="cmark">◆</span>{% endif %}
           #{{ leaf.index }}</div>
       {% endif %}
     {% endfor %}
@@ -153,13 +239,14 @@
 </div>
 
 <div class="panel">
-  <h2 style="margin-top:0">子树证明与范围状态</h2>
+  <h2 style="margin-top:0">各封存单子树证明与范围状态</h2>
   {% if s.subtrees %}
   <table>
-    <tr><th>层级</th><th>节点</th><th>叶子范围</th><th>摘要</th>
+    <tr><th>封存单</th><th>层级</th><th>节点</th><th>叶子范围</th><th>摘要</th>
         <th>路径长</th><th>状态</th></tr>
     {% for t in s.subtrees %}
     <tr class="{{ 'bad' if t.status in bad_statuses else '' }}">
+      <td>#{{ t.manifest_id }}</td>
       <td>L{{ t.level }}</td><td>#{{ t.index }}</td>
       <td>[{{ t.span[0] }}, {{ t.span[1] }})</td>
       <td style="max-width:220px;overflow:hidden;text-overflow:ellipsis">
@@ -178,7 +265,8 @@
   <h2 style="margin-top:0">补传日志片（multipart）</h2>
   <form method="post" action="{{ url_for('upload_chunk') }}"
         enctype="multipart/form-data">
-    <label>原编号（0 ～ {{ s.leaf_count - 1 }}）</label>
+    <label>原编号（0 ～ {{ s.leaf_count - 1 }}）；正文对两张单共享，
+      现行单已验证片不可覆盖，其余可重传</label>
     <input type="number" name="index" required min="0"
            max="{{ s.leaf_count - 1 }}">
     <label>正文文件</label>
@@ -191,6 +279,16 @@
   <h2 style="margin-top:0">另传子树 SHA-256 摘要与路径证明</h2>
   <form method="post" action="{{ url_for('upload_proof') }}">
     <div class="row">
+      <div style="max-width:200px"><label>目标封存单</label>
+        <select name="manifest">
+          <option value="active" selected>active（现行单 #{{ s.active_manifest_id }}）</option>
+          {% if s.candidate_manifest_id %}
+          <option value="candidate">candidate（更正单 #{{ s.candidate_manifest_id }}）</option>
+          {% endif %}
+          {% for m in s.manifests if m.role == 'retired' %}
+          <option value="{{ m.id }}" disabled>#{{ m.id }} retired（不接受迟到证明）</option>
+          {% endfor %}
+        </select></div>
       <div><label>子树层级（0=单片，{{ s.height }}=整卷）</label>
         <input type="number" name="level" required min="0"
                max="{{ s.height }}"></div>
@@ -208,7 +306,7 @@
 <div class="panel">
   <h2 style="margin-top:0">运维</h2>
   <form method="post" action="{{ url_for('reset') }}"
-        onsubmit="return confirm('确定清空全部状态？')">
+        onsubmit="return confirm('确定清空全部状态（含全部封存单）？')">
     <button class="danger" type="submit">清空并重新封存</button>
   </form>
 </div>

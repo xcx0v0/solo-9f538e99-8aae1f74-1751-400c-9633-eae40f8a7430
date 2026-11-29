@@ -8,8 +8,6 @@ Run with the project root on PYTHONPATH and a stdlib-only test runner::
 from __future__ import annotations
 
 import io
-import json
-import os
 import sys
 import tempfile
 import time
@@ -19,8 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import merkle  # noqa: E402
 from app.store import (  # noqa: E402
-    BODY_MISMATCH, PENDING, PROOF_INVALID, VERIFIED, RecoveryError,
-    RecoveryStore, VerifiedError,
+    ACTIVE, BODY_MISMATCH, CANDIDATE, PENDING, PROOF_INVALID, RETIRED,
+    VERIFIED, RecoveryError, RecoveryStore, VerifiedError,
+    canonical_blocks,
 )
 from app.web import create_app  # noqa: E402
 
@@ -376,6 +375,503 @@ def test_flask_end_to_end() -> None:
     app2.extensions["recovery_store"].close()
 
 
+# -------------------------------------------------- correction manifests
+def make_alt_chunks(n: int, size: int = 64) -> list[bytes]:
+    """A second, distinct deterministic volume with the same chunk count."""
+    return [f"corrected-log-{i:04d}".encode().ljust(size, b"#")
+            for i in range(n)]
+
+
+def tree_of(chunks: list[bytes]):
+    leaves = [merkle.leaf_digest(c) for c in chunks]
+    return leaves, merkle.build_levels(leaves)
+
+
+def test_canonical_blocks() -> None:
+    print("[canonical dyadic blocks]")
+    # exhaustive structural check for small trees; count bound for the max tree
+    for n in (2, 4, 8, 16, 32, 64, 128):
+        h = merkle.tree_height(n)
+        for lo in range(n):
+            for hi in range(lo + 1, n + 1):
+                blocks = canonical_blocks(lo, hi)
+                check_cover = (blocks[0][0] == lo and blocks[-1][1] == hi)
+                for (a, c), (d, _e) in zip(blocks, blocks[1:]):
+                    check_cover &= c == d
+                for a, c in blocks:
+                    w = c - a
+                    check_cover &= (w & (w - 1)) == 0 and a % w == 0
+                check_cover &= len(blocks) <= 2 * h
+                if not check_cover:
+                    check(f"blocks[{lo},{hi}) on n={n}", False, str(blocks))
+                    return
+    n = 4096
+    h = merkle.tree_height(n)
+    worst = max(
+        len(canonical_blocks(lo, hi))
+        for lo in range(n) for hi in range(lo + 1, n + 1)
+    )
+    check("worst block count <= 2h <= 4h (n=4096)",
+          worst <= 2 * h <= 4 * h, f"worst={worst}, 2h={2 * h}")
+
+
+def test_candidate_lifecycle_and_switch() -> None:
+    print("[correction manifest: register, dual verification, switch]")
+    st = fresh_store()
+    n = 16
+    chunks_a = make_chunks(n)
+    chunks_b = make_alt_chunks(n)
+    _, levels_a = tree_of(chunks_a)
+    _, levels_b = tree_of(chunks_b)
+    root_a, root_b = levels_a[-1][0], levels_b[-1][0]
+    st.initialize(n, root_a.hex())
+
+    # registration rules
+    try:
+        st.register_candidate(root_a.hex())
+        check("identical correction root rejected", False)
+    except RecoveryError:
+        check("identical correction root rejected", True)
+    reg = st.register_candidate(root_b.hex())
+    cand_id = reg["manifest_id"]
+    check("candidate registered with same chunk count",
+          reg["role"] == CANDIDATE and reg["leaf_count"] == n)
+    try:
+        st.register_candidate(root_b.hex())
+        check("second candidate rejected", False)
+    except RecoveryError:
+        check("second candidate rejected", True)
+    rows = {r["id"]: r["role"] for r in st.manifest_rows()}
+    check("roles are one active + one candidate",
+          sorted(rows.values()) == [ACTIVE, CANDIDATE])
+
+    # supply continues under the active manifest while proofs go to both:
+    # file four L2 subtree proofs per manifest (multi-proof whole-range stitch)
+    for j in range(4):
+        st.upload_proof(2, j, levels_a[2][j], proof_for(levels_a, 2, j),
+                        manifest_ref=ACTIVE)
+        rep = st.upload_proof(2, j, levels_b[2][j],
+                              proof_for(levels_b, 2, j),
+                              manifest_ref=CANDIDATE)
+        check(f"candidate proof {j} pending before bodies",
+              rep["status"] == PENDING and rep["manifest_id"] == cand_id)
+
+    # upload corrected bodies (identical indices; shared body files)
+    for i in range(n):
+        st.upload_chunk(i, chunks_b[i])
+    snap = st.snapshot()
+    check("candidate proofs now verify every leaf",
+          snap["candidate_verified_count"] == n)
+    check("active manifest verifies nothing (different bodies)",
+          snap["counts"]["verified"] == 0
+          and all(not st.leaf_is_verified(i) for i in range(n)))
+    check("downloads still gated by active manifest",
+          all(_blocked(st, i) for i in range(n)))
+
+    # the candidate covers [0,4): validate the read accounting on a switch
+    # that resolves on a small dyadic block.
+    rep = st.switch_manifest(0, 4)
+    check("covered interval switches", rep["switched"]
+          and rep["anchor_reads"] <= 4 * st.height
+          and rep["summary_reads"] == 0)
+    check("switch flips roles only",
+          st.active_manifest_row()["id"] == cand_id)
+    roles = {r["id"]: r["role"] for r in st.manifest_rows()}
+    check("old manifest retired", roles[1] == RETIRED)
+
+    # late proof for the retired manifest cannot change the new result
+    try:
+        st.upload_proof(0, 0, levels_a[0][0], proof_for(levels_a, 0, 0),
+                        manifest_ref=1)
+        check("late proof on retired manifest refused", False)
+    except VerifiedError:
+        check("late proof on retired manifest refused", True)
+
+    # new downloads follow the new manifest and return the corrected bodies
+    check("new manifest releases downloads",
+          st.open_verified_body(7) == chunks_b[7])
+    check("all leaves downloadable after switch",
+          all(st.leaf_is_verified(i) for i in range(n)))
+    # counters within budget and zero body re-reads throughout
+    check("no body re-read during whole workflow",
+          st.counters["body_rereads_total"] == 0)
+
+
+def _blocked(st: RecoveryStore, idx: int) -> bool:
+    try:
+        st.open_verified_body(idx)
+        return False
+    except RecoveryError:
+        return True
+
+
+def test_switch_rejected_when_interval_incomplete() -> None:
+    print("[switch rejection keeps the original manifest]")
+    st = fresh_store()
+    n = 8
+    chunks_a = make_chunks(n)
+    chunks_b = make_alt_chunks(n)
+    _, levels_a = tree_of(chunks_a)
+    _, levels_b = tree_of(chunks_b)
+    st.initialize(n, levels_a[-1][0].hex())
+    cand_id = st.register_candidate(levels_b[-1][0].hex())["manifest_id"]
+
+    # candidate only authenticates leaves 0..3 (one L2 proof + those bodies)
+    st.upload_proof(2, 0, levels_b[2][0], proof_for(levels_b, 2, 0),
+                    manifest_ref=CANDIDATE)
+    for i in range(4):
+        st.upload_chunk(i, chunks_b[i])
+    # keep the active side alive: an active proof over 4..7 with original bodies
+    st.upload_proof(2, 1, levels_a[2][1], proof_for(levels_a, 2, 1),
+                    manifest_ref=ACTIVE)
+    for i in range(4, 8):
+        st.upload_chunk(i, chunks_a[i])
+    check("active supply continues during preparation",
+          st.leaf_is_verified(5) and not st.leaf_is_verified(0))
+
+    # the required continuous interval spans a not-yet-covered leaf
+    rep = st.switch_manifest(0, 8)
+    check("partial coverage blocks the switch", not rep["switched"])
+    check("rejection leaves the active manifest in place",
+          st.active_manifest_row()["id"] != cand_id
+          and st.candidate_manifest_row() is not None)
+    check("rejection reports a failed dyadic block",
+          rep["failed_block"] is not None)
+    check("rejection stayed inside the 4h record budget",
+          rep["anchor_reads"] <= 4 * st.height
+          and rep["summary_reads"] == 1)  # fallback summary consulted once
+
+    # a sub-interval that IS fully covered may switch
+    rep2 = st.switch_manifest(0, 4)
+    check("covered sub-interval switches", rep2["switched"]
+          and st.active_manifest_row()["id"] == cand_id)
+    # leaves 4..7 never passed the new manifest: bodies retained, retransmittable
+    check("unverified-under-new bodies retained on disk",
+          st.body_path(5).is_file())
+    check("leaf 5 not released by the new manifest",
+          not st.leaf_is_verified(5))
+    # retransmit corrected body 5..7 + matching proof, then it verifies
+    st.upload_proof(2, 1, levels_b[2][1], proof_for(levels_b, 2, 1))
+    for i in range(4, 8):
+        st.upload_chunk(i, chunks_b[i])
+    check("retained bodies retransmitted and verified under new manifest",
+          all(st.leaf_is_verified(i) for i in range(n)))
+    check("retransmission never re-read bodies",
+          st.counters["body_rereads_total"] == 0)
+
+
+def test_retransmission_during_preparation() -> None:
+    print("[preparation-period retransmission against both manifests]")
+    st = fresh_store()
+    n = 4
+    chunks_a = make_chunks(n)
+    chunks_b = make_alt_chunks(n)
+    _, levels_a = tree_of(chunks_a)
+    _, levels_b = tree_of(chunks_b)
+    st.initialize(n, levels_a[-1][0].hex())
+    st.register_candidate(levels_b[-1][0].hex())
+    # L1 proofs on both manifests
+    for j in range(2):
+        st.upload_proof(1, j, levels_a[1][j], proof_for(levels_a, 1, j))
+        st.upload_proof(1, j, levels_b[1][j],
+                        proof_for(levels_b, 1, j), manifest_ref=CANDIDATE)
+
+    # wrong body for chunk 0 (plus chunk 1 so the L1 subtree is derivable).
+    # chunk 1 already matches the corrected volume, so the candidate anchor
+    # can be evaluated; the bad chunk 0 must keep both manifests non-verified.
+    st.upload_chunk(0, b"wrong-bytes!!".ljust(64, b"!"))
+    st.upload_chunk(1, chunks_b[1])
+    rows = {(r["manifest_id"], r["status"])
+            for r in st.subtree_rows()
+            if r["level"] == 1 and r["index"] == 0}
+    manifest_ids = {mid for mid, _st in rows}
+    check("bad body prevents verification on both manifests",
+          manifest_ids == {1, 2}
+          and all(st_ != VERIFIED for _mid, st_ in rows))
+    check("active manifest flags body_mismatch",
+          any(st_ == BODY_MISMATCH for _mid, st_ in rows))
+    overwrites = st.counters["chunk_overwrites"]
+    st.upload_chunk(0, chunks_b[0])
+    check("unverified overwrite accepted during preparation",
+          st.counters["chunk_overwrites"] == overwrites + 1)
+
+    # finish with corrected bodies: candidate verifies, active mismatches
+    for i in range(1, n):
+        st.upload_chunk(i, chunks_b[i])
+    snap = st.snapshot()
+    check("candidate fully verified, active fully mismatched",
+          snap["candidate_verified_count"] == n
+          and snap["counts"]["mismatch"] == n)
+    # active manifest mismatch blocks downloads even though bodies exist
+    check("download blocked while active manifest mismatches",
+          _blocked(st, 0))
+    rep = st.switch_manifest(0, n)
+    check("switch after preparation succeeds", rep["switched"])
+    check("downloads exact corrected bytes",
+          st.open_verified_body(0) == chunks_b[0])
+
+
+def test_switch_budget_and_summary_path() -> None:
+    print("[switch read budget: record path and summary fallback]")
+    # leaf-level proofs over the full 4096-tree: the record path exhausts 4h
+    # anchor rows and must fall back to the coverage summary.
+    n = 4096
+    st = fresh_store()
+    chunks = make_chunks(n, size=32)
+    leaves, levels = tree_of(chunks)
+    st.initialize(n, levels[-1][0].hex())
+    alt = make_alt_chunks(n, size=32)
+    _, levels_alt = tree_of(alt)
+    st.register_candidate(levels_alt[-1][0].hex())
+    cand = st.candidate_manifest_row()
+    # one leaf proof per chunk on the candidate, then all corrected bodies
+    for i in range(n):
+        st.upload_proof(0, i, levels_alt[0][i],
+                        proof_for(levels_alt, 0, i), manifest_ref=CANDIDATE)
+    for i in range(n):
+        st.upload_chunk(i, alt[i])
+    h = st.height
+    rep = st.switch_manifest(0, n)
+    check("full-range leaf proofs trigger summary fallback",
+          rep["used_summary"] and rep["summary_reads"] == 1
+          and rep["anchor_reads"] <= 4 * h)
+    check("summary path still switches correctly", rep["switched"]
+          and st.active_manifest_row()["id"] == cand["id"])
+    check("persisted switch counters within budget",
+          st.counters["last_switch_anchor_reads"] <= 4 * h
+          and st.counters["switch_summary_reads_total"] >= 1)
+
+    # coarse proofs on a fresh small store use the pure record path (0 summary)
+    st2 = fresh_store()
+    n2 = 16
+    a = make_chunks(n2)
+    b = make_alt_chunks(n2)
+    _, la = tree_of(a)
+    _, lb = tree_of(b)
+    st2.initialize(n2, la[-1][0].hex())
+    st2.register_candidate(lb[-1][0].hex())
+    for j in range(4):
+        st2.upload_proof(2, j, lb[2][j], proof_for(lb, 2, j),
+                         manifest_ref=CANDIDATE)
+    for i in range(n2):
+        st2.upload_chunk(i, b[i])
+    rep2 = st2.switch_manifest(1, 15)  # awkward interval: 6 dyadic blocks
+    check("coarse proofs decide via records only",
+          rep2["switched"] and rep2["summary_reads"] == 0
+          and rep2["anchor_reads"] >= rep2["block_count"]
+          and rep2["anchor_reads"] <= 4 * st2.height)
+
+
+def test_candidate_restart_and_cancel() -> None:
+    print("[candidate restart persistence + cancellation]")
+    data_dir = tempfile.mkdtemp(prefix="recovery-cand-")
+    n = 8
+    chunks_a = make_chunks(n)
+    chunks_b = make_alt_chunks(n)
+    _, levels_a = tree_of(chunks_a)
+    _, levels_b = tree_of(chunks_b)
+    st = RecoveryStore(data_dir)
+    st.initialize(n, levels_a[-1][0].hex())
+    cand_id = st.register_candidate(levels_b[-1][0].hex())["manifest_id"]
+    st.upload_proof(2, 0, levels_b[2][0], proof_for(levels_b, 2, 0),
+                    manifest_ref=CANDIDATE)
+    for i in range(4):
+        st.upload_chunk(i, chunks_b[i])
+    st.close()
+
+    st2 = RecoveryStore(data_dir)
+    snap = st2.snapshot()
+    check("both manifests survive restart",
+          {m["role"] for m in snap["manifests"]} == {ACTIVE, CANDIDATE}
+          and snap["candidate_manifest_id"] == cand_id)
+    check("candidate verification survives restart",
+          snap["candidate_verified_count"] == 4)
+    rep = st2.switch_manifest(0, 4)
+    check("preparation can conclude after restart", rep["switched"]
+          and st2.active_manifest_row()["id"] == cand_id)
+    st2.close()
+
+    # cancellation path on another store
+    st3 = fresh_store()
+    st3.initialize(n, levels_a[-1][0].hex())
+    cid = st3.register_candidate(levels_b[-1][0].hex())["manifest_id"]
+    st3.upload_proof(1, 0, levels_b[1][0], proof_for(levels_b, 1, 0),
+                     manifest_ref=CANDIDATE)
+    st3.cancel_candidate()
+    check("cancel removes candidate and its anchors",
+          st3.candidate_manifest_row() is None
+          and all(r["manifest_id"] != cid for r in st3.subtree_rows()))
+    try:
+        st3.cancel_candidate()
+        check("cancel without candidate rejected", False)
+    except RecoveryError:
+        check("cancel without candidate rejected", True)
+
+
+def test_legacy_v1_schema_migration() -> None:
+    print("[legacy v1 database migration]")
+    data_dir = tempfile.mkdtemp(prefix="recovery-v1-")
+    import sqlite3
+    n = 8
+    chunks = make_chunks(n)
+    _, levels = tree_of(chunks)
+    # hand-build a v1 database (anchors without manifest_id, root in meta)
+    db = Path(data_dir) / "recovery.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "CREATE TABLE digests (level INTEGER NOT NULL, idx INTEGER NOT NULL,"
+        " digest BLOB NOT NULL, PRIMARY KEY (level, idx));"
+        "CREATE TABLE anchors (level INTEGER NOT NULL, idx INTEGER NOT NULL,"
+        " status TEXT NOT NULL, digest BLOB NOT NULL, path_json TEXT NOT NULL"
+        " DEFAULT '', updated_at REAL NOT NULL, PRIMARY KEY (level, idx));"
+        "CREATE TABLE counters (key TEXT PRIMARY KEY, value INTEGER NOT NULL);"
+    )
+    conn.execute("INSERT INTO meta VALUES('leaf_count', ?)", (str(n),))
+    conn.execute("INSERT INTO meta VALUES('root', ?)", (levels[-1][0].hex(),))
+    conn.execute(
+        "INSERT INTO anchors VALUES(2, 1, ?, ?, '', 1.0)",
+        (PENDING, levels[2][1]),
+    )
+    conn.commit()
+    conn.close()
+
+    st = RecoveryStore(data_dir)
+    check("v1 store comes up initialized", st.initialized
+          and st.leaf_count == n)
+    row = st.active_manifest_row()
+    check("v1 root migrated into an active manifest",
+          row is not None and row["role"] == ACTIVE
+          and row["root"] == levels[-1][0].hex())
+    rows = st.subtree_rows()
+    check("v1 anchors migrated under the active manifest",
+          len(rows) == 1 and rows[0]["status"] == PENDING
+          and rows[0]["manifest_id"] == row["id"])
+    # resume works on the migrated store
+    for i in (4, 5, 7):
+        st.upload_chunk(i, chunks[i])
+    rep = st.upload_chunk(6, chunks[6])
+    check("migrated anchor verifies after resume", rep["verified_now"])
+    st.close()
+
+
+# --------------------------------------------------- correction Flask e2e
+def test_flask_correction_flow() -> None:
+    print("[flask correction manifest end-to-end]")
+    data_dir = tempfile.mkdtemp(prefix="recovery-web-cand-")
+    app = create_app(data_dir)
+    client = app.test_client()
+    n = 8
+    chunks_a = make_chunks(n)
+    chunks_b = make_alt_chunks(n)
+    _, levels_a = tree_of(chunks_a)
+    _, levels_b = tree_of(chunks_b)
+
+    r = client.post("/init", json={"leaf_count": n,
+                                   "root": levels_a[-1][0].hex()})
+    check("init original manifest", r.status_code == 200)
+    r = client.post("/manifests", json={"root": levels_b[-1][0].hex()})
+    check("register candidate via HTTP", r.status_code == 200
+          and r.get_json()["report"]["role"] == CANDIDATE)
+
+    # dual proofs: proofs-first on both manifests
+    for j in range(2):
+        for role, levels in ((ACTIVE, levels_a), (CANDIDATE, levels_b)):
+            r = client.post("/proofs", json={
+                "level": 2, "index": j, "manifest": role,
+                "digest": levels[2][j].hex(),
+                "path": [p.hex() for p in proof_for(levels, 2, j)],
+            }, headers={"Accept": "application/json"})
+            check(f"proof {role} L2#{j}", r.status_code == 200
+                  and r.get_json()["report"]["status"] == PENDING)
+
+    # supply original bodies first: active verifies, candidate stays pending-ish
+    for i, body in enumerate(chunks_a):
+        client.post("/chunks",
+                    data={"index": str(i),
+                          "body": (io.BytesIO(body), f"c{i}.bin")},
+                    content_type="multipart/form-data",
+                    headers={"X-Requested-With": "fetch"})
+    snap = client.get("/snapshot").get_json()
+    check("active manifest verifies original bodies",
+          snap["counts"]["verified"] == n
+          and snap["candidate_verified_count"] == 0)
+    check("download open under active manifest",
+          client.get("/download/2").data == chunks_a[2])
+
+    # retransmit corrected bodies: active-verified chunks are 409-protected
+    r = client.post("/chunks",
+                    data={"index": "0",
+                          "body": (io.BytesIO(chunks_b[0]), "c0.bin")},
+                    content_type="multipart/form-data",
+                    headers={"X-Requested-With": "fetch"})
+    check("active-verified overwrite still HTTP 409", r.status_code == 409)
+
+    # a switch over the candidate cannot pass: candidate has no verified leaf
+    r = client.post("/switch", json={"lo": 0, "hi": n})
+    check("failing switch is 200 with switched=false",
+          r.status_code == 200 and not r.get_json()["report"]["switched"])
+    check("failed switch keeps active manifest",
+          client.get("/snapshot").get_json()["active_manifest_id"] == 1)
+
+    # reset and run the successful path cleanly: corrected bodies only
+    client.post("/reset", json={})
+    client.post("/init", json={"leaf_count": n,
+                               "root": levels_a[-1][0].hex()})
+    cand2 = client.post("/manifests",
+                        json={"root": levels_b[-1][0].hex()}).get_json()
+    cand2_id = cand2["report"]["manifest_id"]
+    for j in range(2):
+        client.post("/proofs", json={
+            "level": 2, "index": j, "manifest": "candidate",
+            "digest": levels_b[2][j].hex(),
+            "path": [p.hex() for p in proof_for(levels_b, 2, j)],
+        })
+    for i, body in enumerate(chunks_b):
+        client.post("/chunks",
+                    data={"index": str(i),
+                          "body": (io.BytesIO(body), f"c{i}.bin")},
+                    content_type="multipart/form-data",
+                    headers={"X-Requested-With": "fetch"})
+    r = client.post("/switch", json={"lo": 0, "hi": n})
+    rep = r.get_json()["report"]
+    check("successful switch over HTTP", r.status_code == 200
+          and rep["switched"] and rep["anchor_reads"] <= 4 * 3)
+    check("new manifest is now active",
+          client.get("/snapshot").get_json()["active_manifest_id"] == cand2_id)
+
+    # late proof to the retired manifest is refused with 409
+    retired_id = next(
+        m["id"] for m in client.get("/snapshot").get_json()["manifests"]
+        if m["role"] == RETIRED
+    )
+    r = client.post("/proofs", json={
+        "level": 0, "index": 0, "manifest": str(retired_id),
+        "digest": levels_a[0][0].hex(),
+        "path": [p.hex() for p in proof_for(levels_a, 0, 0)],
+    }, headers={"Accept": "application/json"})
+    check("retired-manifest proof HTTP 409", r.status_code == 409)
+    # an unknown manifest id is a plain 400
+    r = client.post("/proofs", json={
+        "level": 0, "index": 0, "manifest": "999",
+        "digest": levels_a[0][0].hex(),
+        "path": [p.hex() for p in proof_for(levels_a, 0, 0)],
+    }, headers={"Accept": "application/json"})
+    check("unknown manifest id HTTP 400", r.status_code == 400)
+    # bad range inputs are 400, not crashes
+    check("inverted range rejected",
+          client.post("/switch", json={"lo": 4, "hi": 2}).status_code == 400)
+    check("out-of-tree range rejected",
+          client.post("/switch", json={"lo": 0, "hi": n + 1}).status_code == 400)
+    # page renders the correction panel
+    r = client.get("/")
+    check("page renders manifest panel + switch result",
+          r.status_code == 200
+          and "封存单".encode() in r.data
+          and "retired".encode() in r.data)
+    app.extensions["recovery_store"].close()
+
+
 def main() -> int:
     t0 = time.time()
     test_merkle_math()
@@ -384,6 +880,14 @@ def main() -> int:
     test_read_budget_and_no_body_reread()
     test_persistence_across_restart()
     test_flask_end_to_end()
+    test_canonical_blocks()
+    test_candidate_lifecycle_and_switch()
+    test_switch_rejected_when_interval_incomplete()
+    test_retransmission_during_preparation()
+    test_switch_budget_and_summary_path()
+    test_candidate_restart_and_cancel()
+    test_legacy_v1_schema_migration()
+    test_flask_correction_flow()
     print(f"\n{PASS} passed, {FAIL} failed, {time.time() - t0:.1f}s")
     return 1 if FAIL else 0
 

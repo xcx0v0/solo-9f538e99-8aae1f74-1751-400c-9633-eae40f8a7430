@@ -5,8 +5,12 @@ Routes
 GET  /                 status page
 POST /init             seal root + chunk count (form or JSON)
 POST /chunks           upload one log chunk: multipart fields index, body
-POST /proofs           upload a subtree path proof: level, index, digest, path
-GET  /download/<int>   download a chunk iff its subtree is verified
+POST /proofs           upload a subtree path proof: level, index, digest,
+                       path, optional manifest (id | active | candidate)
+POST /manifests        register a correction manifest (new root, same count)
+POST /manifests/cancel abandon the correction manifest
+POST /switch           switch over a continuous leaf interval [lo, hi)
+GET  /download/<int>   download a chunk iff verified under the active manifest
 POST /reset            wipe all state (operator / tests)
 
 Every mutating route answers JSON when called with ``Accept: application/json``
@@ -19,7 +23,7 @@ import os
 from pathlib import Path
 
 from flask import (
-    Flask, Response, abort, flash, jsonify, redirect, render_template,
+    Flask, Response, flash, jsonify, redirect, render_template,
     request, send_file, url_for,
 )
 
@@ -127,8 +131,10 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
             index = int(payload["index"])
             digest = merkle.parse_hex_digest(payload["digest"], "subtree digest")
             path = merkle.parse_hex_path(payload.get("path", ""))
-            report = store.upload_proof(level, index, digest, path)
-        except VerifiedError as exc:  # proofs don't overwrite verified bodies
+            manifest_ref = payload.get("manifest", "active")
+            report = store.upload_proof(
+                level, index, digest, path, manifest_ref=manifest_ref)
+        except VerifiedError as exc:  # retired manifest / protected data
             return fail(exc, status=409)
         except (RecoveryError, KeyError, TypeError, ValueError) as exc:
             return fail(exc if isinstance(exc, RecoveryError)
@@ -136,20 +142,81 @@ def create_app(data_dir: str | os.PathLike | None = None) -> Flask:
         if wants_json():
             return jsonify({"ok": True, "report": report})
         lo, hi = report["span"]
+        where = f"manifest #{report['manifest_id']} ({report['role']})"
         if report["status"] == PROOF_INVALID:
-            flash(f"proof rejected for range [{lo},{hi}): "
-                  "does not fold to the sealed root", "error")
+            flash(f"proof rejected for {where} range [{lo},{hi}): "
+                  "does not fold to that manifest root", "error")
         else:
             flash(
-                f"proof accepted for range [{lo},{hi}): {report['status']}",
+                f"proof accepted for {where} range [{lo},{hi}): "
+                f"{report['status']}",
                 "ok" if report["status"] == "verified" else "info",
             )
+        return redirect(url_for("index"))
+
+    @app.post("/manifests")
+    def register_candidate():
+        try:
+            payload = request.get_json(silent=True) or request.form
+            root_hex = str(payload["root"]).strip()
+            report = store.register_candidate(root_hex)
+        except (RecoveryError, KeyError, TypeError, ValueError) as exc:
+            return fail(exc if isinstance(exc, RecoveryError)
+                        else RecoveryError(f"bad input: {exc}"))
+        msg = (f"correction manifest #{report['manifest_id']} registered "
+               f"({report['leaf_count']} chunks, root "
+               f"{report['root'][:16]}…); supply continues on the active manifest")
+        if wants_json():
+            return jsonify({"ok": True, "report": report, "message": msg,
+                            "snapshot": store.snapshot()})
+        flash(msg, "info")
+        return redirect(url_for("index"))
+
+    @app.post("/manifests/cancel")
+    def cancel_candidate():
+        try:
+            report = store.cancel_candidate()
+        except RecoveryError as exc:
+            return fail(exc, status=409)
+        msg = f"correction manifest #{report['cancelled_manifest_id']} cancelled"
+        if wants_json():
+            return jsonify({"ok": True, "report": report, "message": msg,
+                            "snapshot": store.snapshot()})
+        flash(msg, "info")
+        return redirect(url_for("index"))
+
+    @app.post("/switch")
+    def switch_manifest():
+        try:
+            payload = request.get_json(silent=True) or request.form
+            lo = int(payload["lo"])
+            hi = int(payload["hi"])
+            report = store.switch_manifest(lo, hi)
+        except (RecoveryError, KeyError, TypeError, ValueError) as exc:
+            return fail(exc if isinstance(exc, RecoveryError)
+                        else RecoveryError(f"bad input: {exc}"))
+        rng = f"[{report['range'][0]}, {report['range'][1]})"
+        reads = (f"anchor reads {report['anchor_reads']}/"
+                 f"{report['budget']} + summary reads "
+                 f"{report['summary_reads']}")
+        if report["switched"]:
+            msg = (f"SWITCHED to manifest #{report['active_manifest_id']} "
+                   f"over {rng}: {reads}")
+        else:
+            extra = (f", block {report['failed_block']} not verified under the "
+                     "correction manifest" if report["failed_block"] else "")
+            msg = (f"switch rejected for {rng}: keeping the original manifest"
+                   f" ({reads}{extra})")
+        if wants_json():
+            return jsonify({"ok": True, "report": report, "message": msg,
+                            "snapshot": store.snapshot()})
+        flash(msg, "ok" if report["switched"] else "error")
         return redirect(url_for("index"))
 
     @app.get("/download/<int:leaf_idx>")
     def download(leaf_idx: int):
         try:
-            data = store.open_verified_body(leaf_idx)
+            store.open_verified_body(leaf_idx)  # gates on the active manifest
         except RecoveryError as exc:
             return fail(exc, status=403)
         return send_file(
